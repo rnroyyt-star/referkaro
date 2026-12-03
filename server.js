@@ -81,6 +81,8 @@ if(seededManaged)save();
 let unlockRewardsMigrated=false;
 for(const unlock of D.referralUnlocks){if(unlock&&unlock.status==='Completed'&&creditWalletUnlockRewards(unlock))unlockRewardsMigrated=true}
 if(unlockRewardsMigrated)save();
+// Materialize existing verified-payment referral credits after the persistent state has loaded.
+let paymentRewardsMigrated=false;for(const payment of D.pays)if(payment&&payment.status==='Verified'&&creditPaymentReferralRewards(payment))paymentRewardsMigrated=true;if(paymentRewardsMigrated)save();
 // One-time baseline reset: current dashboard Revenue and Verified count become 0.
 // Future verified payments continue increasing normally.
 if(!D.adminStatsReset){
@@ -99,13 +101,7 @@ if(!D.adminStatsReset){
 const ver=u=>!!u.admin||(!u.taskLocked&&(!!u.managedAccount||!!u.adminVerified||!!u.referralUnlockAt||D.pays.some(p=>p.uid===u.id&&p.status==='Verified')));
 const walletEntries=u=>{
  const e=[];
- const add=(uid,amt,level,who)=>D.pays.filter(p=>p.uid===uid&&p.status==='Verified').forEach(p=>e.push({id:'ref-'+p.id,kind:'referral',level,who,ts:p.vts||p.ts,amt}));
- const l1=D.users.filter(x=>x.refBy===u.id),l1ids=new Set(l1.map(x=>x.id));
- const l2=D.users.filter(x=>l1ids.has(x.refBy)),l2ids=new Set(l2.map(x=>x.id));
- const l3=D.users.filter(x=>l2ids.has(x.refBy));
- l1.forEach(r=>D.pays.filter(p=>p.uid===r.id&&p.status==='Verified').forEach(p=>e.push({id:'ref-'+p.id,kind:'referral',level:1,who:r.name,ts:p.vts||p.ts,amt:p.comm!=null?p.comm:C.commission})));
- l2.forEach(r=>add(r.id,C.level2,2,r.name));
- l3.forEach(r=>add(r.id,C.level3,3,r.name));
+ (u.paymentReferralRewards||[]).forEach(x=>{const target=D.users.find(z=>z.id===x.targetId);e.push({id:'payment-referral-'+x.sourceId+'-'+x.level,kind:'referral',level:x.level,who:'Verified payment referral'+(target?' — '+target.name:''),ts:x.ts||Date.now(),amt:+x.amount||0})});
  (u.dailyRewards||[]).forEach(x=>e.push({id:'daily-'+x.day,kind:'daily',level:0,who:'Daily Task',ts:x.ts||Date.now(),amt:x.amount||C.dailyReward}));
  (u.taskReferralRewards||[]).forEach(x=>{const rr=D.users.find(z=>z.id===x.uid);e.push({id:'task-ref-'+(x.id||x.uid+'-'+(x.day||x.ts||'legacy')),kind:'taskref',level:1,who:'Direct referral task complete'+(rr?' — '+rr.name:''),ts:x.ts||Date.now(),amt:x.amount==null?C.taskReferral:(+x.amount||0)})});
  (u.taskReferralLevel2Rewards||[]).forEach(x=>{const rr=D.users.find(z=>z.id===x.uid);e.push({id:'task-ref2-'+(x.id||x.uid+'-'+(x.day||x.ts||'legacy')),kind:'taskref2',level:2,who:'Level 2 referral task complete'+(rr?' — '+rr.name:''),ts:x.ts||Date.now(),amt:x.amount==null?C.taskReferralLevel2:(+x.amount||0)})});
@@ -136,6 +132,17 @@ const creditWalletUnlockRewards=unlock=>{
   item.user.walletUnlockRewards.push({sourceId:unlock.id,targetId:target.id,level:item.level,amount:Math.max(0,Number(item.amount)||0),ts:unlock.ts||Date.now()});changed=true;
  }
  return changed;
+};
+// Freeze payment referral credits against the referral chain that existed when the payment was verified.
+// This keeps old wallet money/history unchanged after an admin changes a referral parent.
+const creditPaymentReferralRewards=payment=>{
+ if(!payment||payment.status!=='Verified'||!payment.id)return false;
+ const target=D.users.find(x=>x.id===payment.uid);if(!target)return false;
+ const directId=payment.referrerId||target.refBy||null;let parent=directId?D.users.find(x=>x.id===directId):null;if(!parent)return false;
+ const levels=[{user:parent,level:1,amount:payment.comm!=null?Number(payment.comm):C.commission}];
+ const second=parent.refBy?D.users.find(x=>x.id===parent.refBy):null;if(second)levels.push({user:second,level:2,amount:C.level2});
+ const third=second&&second.refBy?D.users.find(x=>x.id===second.refBy):null;if(third)levels.push({user:third,level:3,amount:C.level3});
+ let changed=false;for(const item of levels){item.user.paymentReferralRewards=Array.isArray(item.user.paymentReferralRewards)?item.user.paymentReferralRewards:[];if(item.user.paymentReferralRewards.some(x=>x.sourceId===payment.id&&x.level===item.level))continue;item.user.paymentReferralRewards.push({sourceId:payment.id,targetId:target.id,level:item.level,amount:Math.max(0,Number(item.amount)||0),ts:payment.vts||payment.ts||Date.now()});changed=true}return changed;
 };
 // ---- daily task content (edit content.json, not this file) ----
 const CF=E.CONTENT_FILE||path.join(__dirname,'content.json');
@@ -244,7 +251,7 @@ async function rzpFetch(method,endpoint,payload){
 const rzpWebhookOk=(raw,sig)=>{if(!RZP_WEBHOOK||!sig)return false;const exp=crypto.createHmac('sha256',RZP_WEBHOOK).update(raw).digest('hex');return same(String(sig),exp)};
 const markRazorpayVerified=(p,paymentId)=>{
  if(!p||p.status==='Verified')return false;
- p.status='Verified';p.vts=Date.now();p.comm=C.commission;p.razorpayPaymentId=paymentId||p.razorpayPaymentId||'';p.updated=Date.now();
+ p.status='Verified';p.vts=Date.now();p.comm=C.commission;p.razorpayPaymentId=paymentId||p.razorpayPaymentId||'';p.updated=Date.now();creditPaymentReferralRewards(p);
  p.qrId=p.qrId||'razorpay';
  const qid=p.qrId;D.qrStats=D.qrStats||{};D.qrStats[qid]=D.qrStats[qid]||{submitted:0,verified:0,people:[],amount:0,verifiedAmount:0,created:Date.now()};
  const st=D.qrStats[qid];if(!st.verifiedIds)st.verifiedIds=[];
@@ -257,7 +264,7 @@ const markRazorpayVerified=(p,paymentId)=>{
 // Only a payment initiated after the current lock may unlock it.
 const unlockForFreshPayment=p=>{const paidUser=D.users.find(x=>x.id===p.uid);if(!paidUser||!paidUser.taskLocked)return false;const lockAt=Number(paidUser.taskLockedAt||0),createdAt=Number(p.ts||0);if(createdAt<=lockAt)return false;paidUser.taskLocked=false;delete paidUser.taskLockedAt;paidUser.taskUnlockedByPaymentAt=Date.now();return true};
 const ensureTaskLockTimestamp=u=>{if(u.taskLocked&&!Number(u.taskLockedAt)){u.taskLockedAt=Date.now();save()}};
-const hasBlockingPayment=u=>D.pays.some(p=>p.uid===u.id&&(p.status==='Pending Verification'&&(!u.taskLocked||Number(p.ts||0)>Number(u.taskLockedAt||0))||p.status==='Verified'&&!u.taskLocked));
+const hasBlockingPayment=u=>!!(u&&(u.adminVerified||u.referralUnlockAt))||D.pays.some(p=>p.uid===u.id&&(p.status==='Pending Verification'&&(!u.taskLocked||Number(p.ts||0)>Number(u.taskLockedAt||0))||p.status==='Verified'&&!u.taskLocked));
 // ---- routes ----
 function saveUploadData(data,prefix,maxBytes){if(!data)return '';const m=String(data).match(/^data:([^;]+);base64,([A-Za-z0-9+\/=]+)$/);if(!m)throw new Error('Invalid upload');const mime=m[1].toLowerCase(),buf=Buffer.from(m[2],'base64');if(buf.length>maxBytes)throw new Error('Upload is too large');const ext=({ 'video/mp4':'mp4','video/webm':'webm','video/ogg':'ogg','image/png':'png','image/jpeg':'jpg','image/webp':'webp' })[mime];if(!ext)throw new Error('Unsupported upload type');const name=prefix+'-'+crypto.randomBytes(6).toString('hex')+'.'+ext;fs.writeFileSync(path.join(UPLOAD_DIR,name),buf);return '/uploads/'+name}
 const R={
@@ -417,7 +424,33 @@ const R={
  async 'admin/user'(r,res,b,u){if(!u.admin)return bad(res,'Forbidden',403);const t=D.users.find(x=>x.id===b.id);if(!t||t.admin)return bad(res,'Invalid user');
   if(b.action==='setdiscount'){const raw=b.percent;const pct=Number(raw);if(raw===null||raw===undefined||raw===''||!Number.isFinite(pct)||pct<0||pct>100)return bad(res,'Discount must be between 0% and 100%');t.referralDiscountPct=pct;save();return send(res,200,{ok:1,referralDiscountPct:pct})}
   if(b.action==='resetdiscount'){delete t.referralDiscountPct;save();return send(res,200,{ok:1,referralDiscountPct:null})}
-  if(b.action==='verify'){t.adminVerified=true;t.adminVerifiedAt=Date.now();t.taskLocked=false;delete t.taskLockedAt;save();return send(res,200,{ok:1,verified:true})}
+  if(b.action==='verify'){
+   const wasVerified=!!t.adminVerified;
+   t.adminVerified=true;t.adminVerifiedAt=t.adminVerifiedAt||Date.now();t.taskLocked=false;delete t.taskLockedAt;
+   // Admin verification is a referral conversion, never a customer payment.
+   // Backfill a missing referral credit once for users verified by older builds.
+   if(!t.admin&&!t.managedAccount&&!t.demo&&!t.blocked&&!t.referralUnlockAt&&!D.pays.some(p=>p.uid===t.id&&p.status==='Verified')){
+    D.referralUnlocks=Array.isArray(D.referralUnlocks)?D.referralUnlocks:[];
+    let unlock=D.referralUnlocks.find(x=>x&&x.targetId===t.id&&x.sourceType==='admin_verify');
+    if(!unlock){unlock={id:'adminverify-'+t.id,sourceType:'admin_verify',referrerId:t.refBy||null,targetId:t.id,targetName:str(t.name,60),amount:0,ts:Date.now(),status:'Completed'};D.referralUnlocks.push(unlock)}
+    if(t.refBy)creditWalletUnlockRewards(unlock);
+    if(t.refBy)t.adminVerifiedReferralRewardId=unlock.id;
+   }
+   save();return send(res,200,{ok:1,verified:true,alreadyVerified:wasVerified,referralRewarded:!!t.adminVerifiedReferralRewardId})
+  }
+  if(b.action==='change-referral'){
+   const code=str(b.referralCode,40).trim().toUpperCase();if(!code)return bad(res,'Enter the new referrer code');
+   const parent=D.users.find(x=>String(x.ref||'').toUpperCase()===code&&!x.admin&&!x.managedAccount&&!x.demo&&!x.blocked);
+   if(!parent)return bad(res,'Referral code not found or referrer is not eligible',404);
+   if(parent.id===t.id)return bad(res,'A user cannot be their own referrer',409);
+   // Reject moving a user below any of their descendants; that would create a cycle.
+   let cursor=parent,seen=new Set();while(cursor&&cursor.refBy){if(cursor.id===t.id)return bad(res,'This change would create a circular referral chain',409);if(seen.has(cursor.id))return bad(res,'Existing referral chain contains a cycle; contact support',409);seen.add(cursor.id);cursor=D.users.find(x=>x.id===cursor.refBy)}
+   if(cursor&&cursor.id===t.id)return bad(res,'This change would create a circular referral chain',409);
+   const previous=t.refBy||null;if(previous===parent.id)return bad(res,'This user is already under this referrer',409);
+   t.referralChangeHistory=Array.isArray(t.referralChangeHistory)?t.referralChangeHistory:[];
+   t.referralChangeHistory.push({previousReferrerId:previous,newReferrerId:parent.id,changedAt:Date.now(),changedBy:u.id});
+   t.refBy=parent.id;t.referralChangedAt=Date.now();save();return send(res,200,{ok:1,previousReferrerId:previous,newReferrerId:parent.id,subtreePreserved:true,historicalRewardsPreserved:true})
+  }
   if(b.action==='unlockallow'){t.walletUnlockOverride=true;save();return send(res,200,{ok:1,walletUnlockOverride:true})}
   if(b.action==='unlockdeny'){delete t.walletUnlockOverride;save();return send(res,200,{ok:1,walletUnlockOverride:false})}
   if(b.action==='tasklock'){if(!t.taskLocked||!Number(t.taskLockedAt)){t.taskLocked=true;t.taskLockedAt=Date.now();delete t.taskUnlockedByPaymentAt;}save();return send(res,200,{ok:1,taskLocked:true})}
@@ -506,7 +539,9 @@ const R={
   if(t.referralUnlockAt||D.pays.some(p=>p.uid===t.id&&p.status==='Verified'))return bad(res,'This user has already completed a task unlock payment. Contact admin if access is still locked.',409);
   if(hasBlockingPayment(t))return bad(res,"This user already has a payment pending or verified. Ask them to check their payment status.",409);
   if(u.admin||u.managedAccount)return bad(res,'This wallet cannot be used for referral unlock.',403);
-  const amount=payTotalFor(t),current=bal(u);
+  // Wallet unlock is charged at the exact admin-configured ID unlock price.
+  // Checkout fee/referral discount apply to cash payment checkout only.
+  const amount=Math.round(C.price*100)/100,current=bal(u);
   if(!Number.isFinite(amount)||amount<=0)return bad(res,'Invalid task unlock amount. Please contact admin.',409);
   if(current+1e-9<amount)return send(res,409,{ok:0,code:'INSUFFICIENT_BALANCE',error:'Insufficient wallet balance. The referred user must log in and pay for their own task unlock.',balance:current,amount});
   const now=Date.now(),id=rid();
@@ -528,7 +563,7 @@ const R={
   const t=found.x,verified=D.pays.some(p=>p.uid===t.id&&p.status==='Verified');
   const taskUnlocked=!!t.admin||!!(t&&!t.taskLocked&&(t.managedAccount||t.demo||t.adminVerified||t.referralUnlockAt||verified));
   const pending=D.pays.some(p=>p.uid===t.id&&p.status==='Pending Verification'),previouslyPaid=!!t.referralUnlockAt||D.pays.some(p=>p.uid===t.id&&p.status==='Verified');
-  send(res,200,{ok:1,uid:t.id,name:str(t.name,60)||'Referral user',level:found.level,taskUnlocked,paymentStatus:verified?'Verified':pending?'Pending verification':t.referralUnlockAt?'Unlocked by referral wallet':'Not verified',unlockPrice:payTotalFor(t),referrerBalance:bal(u),canWalletUnlock:found.level===1&&!taskUnlocked&&!pending&&!previouslyPaid&&!t.blocked&&!t.managedAccount&&!u.admin&&!u.managedAccount&&unlockSummary(u).enabled&&unlockSummary(u).met,verifiedDirectRefs:unlockSummary(u).verified,pendingDirectRefs:unlockSummary(u).pending,unlockEnabled:unlockSummary(u).enabled,unlockRefsRequired:C.minUnlockRefs,unlockRefsRemaining:unlockSummary(u).remaining,summary:unlockSummary(u),walletSufficient:bal(u)+1e-9>=payTotalFor(t)});
+  send(res,200,{ok:1,uid:t.id,name:str(t.name,60)||'Referral user',level:found.level,taskUnlocked,paymentStatus:verified?'Verified':pending?'Pending verification':t.referralUnlockAt?'Unlocked by referral wallet':'Not verified',unlockPrice:Math.round(C.price*100)/100,referrerBalance:bal(u),canWalletUnlock:found.level===1&&!taskUnlocked&&!pending&&!previouslyPaid&&!t.blocked&&!t.managedAccount&&!u.admin&&!u.managedAccount&&unlockSummary(u).enabled&&unlockSummary(u).met,verifiedDirectRefs:unlockSummary(u).verified,pendingDirectRefs:unlockSummary(u).pending,unlockEnabled:unlockSummary(u).enabled,unlockRefsRequired:C.minUnlockRefs,unlockRefsRemaining:unlockSummary(u).remaining,summary:unlockSummary(u),walletSufficient:bal(u)+1e-9>=C.price});
  },
  async 'bonus/claim'(r,res,b,u){const id=str(b.id,80),x=(u.bonuses||[]).find(v=>v.id===id);if(!x)return bad(res,'Bonus not found',404);if(x.status==='Claimed')return bad(res,'Bonus already claimed',409);if(x.status!=='Pending')return bad(res,'Bonus is not available',409);x.status='Claimed';x.claimedAt=Date.now();if(u.managedAccount){u.demoStats=u.demoStats||{balance:0,earned:0,referrals:0,withdrawals:0};u.demoStats.balance=(+u.demoStats.balance||0)+(+x.amount||0);u.demoStats.earned=(+u.demoStats.earned||0)+(+x.amount||0)}save();send(res,200,{ok:1,bonus:{id:x.id,amount:x.amount,status:x.status}})},
  async 'daily-referral/claim'(r,res,b,u){const targetId=str(b.targetId,80),v=dailyTargetProgress(u),t=v.targets.find(x=>x.id===targetId);if(!t)return bad(res,'Daily target not found',404);if(!t.completed)return bad(res,'Target is not complete yet');if(t.claimed)return bad(res,'This target reward has already been claimed today',409);u.dailyReferralClaims=Array.isArray(u.dailyReferralClaims)?u.dailyReferralClaims:[];u.dailyReferralClaims.push({day:v.day,targetId,amount:t.amount,claimedAt:Date.now()});u.dailyReferralRewards=Array.isArray(u.dailyReferralRewards)?u.dailyReferralRewards:[];u.dailyReferralRewards.push({id:rid(),day:v.day,targetId,amount:t.amount,ts:Date.now()});if(u.managedAccount){u.demoStats=u.demoStats||{balance:0,earned:0,referrals:0,withdrawals:0};u.demoStats.balance=(+u.demoStats.balance||0)+t.amount;u.demoStats.earned=(+u.demoStats.earned||0)+t.amount}save();send(res,200,{ok:1,amount:t.amount})},
@@ -545,7 +580,7 @@ const R={
   const upiOpenApp=b.upiOpenApp!==false,paymentMode=b.paymentMode==='qr'?'qr':'razorpay';if(!/^https?:\/\//.test(telegramJoin)||!/^https?:\/\//.test(telegramSupport)||!/^https?:\/\//.test(authSupport))return bad(res,'Enter all three valid http/https links');if(paymentMode==='qr'&&!paySlots().slots.some(x=>x&&x.upi&&x.qr))return bad(res,'Save at least one valid QR and UPI ID before enabling QR mode');D.settings=D.settings||{};D.settings.telegramJoin=telegramJoin;D.settings.telegramSupport=telegramSupport;D.settings.authSupport=authSupport;D.settings.upiOpenApp=upiOpenApp;D.settings.paymentMode=paymentMode;delete D.settings.telegram;save();send(res,200,{ok:1,paymentMode})},
  async 'admin/pay'(r,res,b,u){if(!u.admin)return bad(res,'Forbidden',403);const p=D.pays.find(x=>x.id===b.id);
   if(!p||p.status!=='Pending Verification'||!['Verified','Rejected'].includes(b.status))return bad(res,'Invalid action');
-  const wasVerified=p.status==='Verified';p.status=b.status;if(b.status==='Verified'&&!wasVerified){unlockForFreshPayment(p);p.vts=Date.now();p.comm=C.commission;const qid=p.qrId||((paySlots().slots[p.slot]||{}).qid);if(qid){D.qrStats[qid]=D.qrStats[qid]||{submitted:0,verified:0,people:[],amount:0,verifiedAmount:0,created:Date.now()};const st=D.qrStats[qid];st.verified++;st.verifiedAmount+=p.amt;if(!st.people.includes(p.uid))st.people.push(p.uid)}}p.updated=Date.now();save();send(res,200,{ok:1,payment:{id:p.id,uid:p.uid,status:p.status,utr:p.utr,amt:p.amt}})},
+  const wasVerified=p.status==='Verified';p.status=b.status;if(b.status==='Verified'&&!wasVerified){unlockForFreshPayment(p);p.vts=Date.now();p.comm=C.commission;creditPaymentReferralRewards(p);const qid=p.qrId||((paySlots().slots[p.slot]||{}).qid);if(qid){D.qrStats[qid]=D.qrStats[qid]||{submitted:0,verified:0,people:[],amount:0,verifiedAmount:0,created:Date.now()};const st=D.qrStats[qid];st.verified++;st.verifiedAmount+=p.amt;if(!st.people.includes(p.uid))st.people.push(p.uid)}}p.updated=Date.now();save();send(res,200,{ok:1,payment:{id:p.id,uid:p.uid,status:p.status,utr:p.utr,amt:p.amt}})},
  async 'admin/wd'(r,res,b,u){if(!u.admin)return bad(res,'Forbidden',403);const w=D.wd.find(x=>x.id===b.id);
   if(!w||!['Pending','Processing'].includes(w.status)||!['Processing','Completed','Rejected'].includes(b.status)||w.status===b.status)return bad(res,'Invalid action');
   const utr=str(b.utr,40);if(utr&&!UTR_RE.test(utr))return bad(res,'UTR 6 se 40 letters/numbers ka hona chahiye');
